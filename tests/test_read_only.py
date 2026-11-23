@@ -301,3 +301,96 @@ class TestDockerDefault:
         assert names, "no tools were listed"
         assert not names & {"monarch_login", "monarch_login_with_token", "monarch_logout"}
         assert not names & read_only.MUTATING_TOOLS
+
+
+class TestHideSessionTools:
+    """Writes stay available, only the tools that change the session are hidden.
+
+    For a remote deployment that must still edit data but should not let a
+    caller log out or swap the stored Monarch session.
+    """
+
+    @pytest.mark.parametrize("value", ["1", "true", "YES", " on "])
+    def test_truthy_values_enable_it(self, monkeypatch, value):
+        monkeypatch.setenv(read_only.HIDE_SESSION_ENV_VAR, value)
+        assert read_only.hide_session_tools() is True
+
+    @pytest.mark.parametrize("value", ["", "0", "false", "no", "maybe"])
+    def test_everything_else_leaves_it_off(self, monkeypatch, value):
+        monkeypatch.setenv(read_only.HIDE_SESSION_ENV_VAR, value)
+        assert read_only.hide_session_tools() is False
+
+    def test_session_tools_are_part_of_the_mutating_set(self):
+        assert read_only.SESSION_TOOLS <= read_only.MUTATING_TOOLS
+        assert read_only.SESSION_TOOLS == {
+            "monarch_login",
+            "monarch_login_with_token",
+            "monarch_logout",
+        }
+
+    @staticmethod
+    def _registered_after_install(monkeypatch, names):
+        registered = []
+
+        class FakeMCP:
+            def tool(self, *args, **kwargs):
+                def decorator(fn):
+                    registered.append(fn.__name__)
+                    return fn
+
+                return decorator
+
+        fake = FakeMCP()
+        read_only.install(fake)
+        for name in names:
+            fn = type(name, (), {"__call__": lambda self: None})()
+            fn.__name__ = name
+            fake.tool()(fn)
+        return registered
+
+    def test_only_session_tools_are_skipped(self, monkeypatch):
+        monkeypatch.delenv(read_only.ENV_VAR, raising=False)
+        monkeypatch.setenv(read_only.HIDE_SESSION_ENV_VAR, "1")
+        registered = self._registered_after_install(
+            monkeypatch,
+            ["monarch_logout", "monarch_login", "monarch_login_with_token", "update_transaction", "get_accounts"],
+        )
+        assert registered == ["update_transaction", "get_accounts"]
+
+    def test_read_only_still_wins_when_both_are_set(self, monkeypatch):
+        monkeypatch.setenv(read_only.ENV_VAR, "1")
+        monkeypatch.setenv(read_only.HIDE_SESSION_ENV_VAR, "1")
+        registered = self._registered_after_install(
+            monkeypatch, ["monarch_logout", "update_transaction", "get_accounts"]
+        )
+        assert registered == ["get_accounts"]
+
+    def test_nothing_is_skipped_when_neither_is_set(self, monkeypatch):
+        monkeypatch.delenv(read_only.ENV_VAR, raising=False)
+        monkeypatch.delenv(read_only.HIDE_SESSION_ENV_VAR, raising=False)
+        registered = self._registered_after_install(
+            monkeypatch, ["monarch_logout", "update_transaction"]
+        )
+        assert registered == ["monarch_logout", "update_transaction"]
+
+    def test_real_server_lists_writes_but_not_session_tools(self, tmp_path):
+        """Registration through the real app, not just the fake."""
+        import os
+
+        env = {**os.environ, read_only.HIDE_SESSION_ENV_VAR: "1"}
+        env.pop(read_only.ENV_VAR, None)
+        env["HOME"] = str(tmp_path)
+        env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+        script = (
+            "import asyncio\n"
+            "from monarch_mcp_server.app import mcp\n"
+            "names = {t.name for t in asyncio.run(mcp.list_tools())}\n"
+            "print(','.join(sorted(names)))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True
+        )
+        names = set(result.stdout.strip().split(","))
+        assert not names & read_only.SESSION_TOOLS
+        assert {"update_transaction", "create_transaction_rule", "get_accounts"} <= names
+        assert (read_only.MUTATING_TOOLS - read_only.SESSION_TOOLS) <= names

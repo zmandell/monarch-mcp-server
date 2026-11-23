@@ -18,8 +18,20 @@ from typing import Any, Callable, FrozenSet, TypeVar
 logger = logging.getLogger(__name__)
 
 ENV_VAR = "MONARCH_MCP_READ_ONLY"
+HIDE_SESSION_ENV_VAR = "MONARCH_MCP_HIDE_SESSION_TOOLS"
 
 _TRUTHY = frozenset({"1", "true", "t", "yes", "y", "on"})
+
+# Tools that log in, replace or delete the stored Monarch session. Read only
+# mode hides them along with every other write; HIDE_SESSION_ENV_VAR hides just
+# these, for a remote deployment that should still be able to edit data.
+SESSION_TOOLS: FrozenSet[str] = frozenset(
+    {
+        "monarch_login",
+        "monarch_login_with_token",
+        "monarch_logout",
+    }
+)
 
 # Every registered tool that writes. Listed explicitly rather than matched by
 # name prefix: this is a security control, and a tool silently failing to be
@@ -60,9 +72,7 @@ MUTATING_TOOLS: FrozenSet[str] = frozenset(
         # Session mutation. Logging out or replacing the stored session is a
         # change to durable state, and a read only deployment should not be
         # able to do it either.
-        "monarch_login",
-        "monarch_login_with_token",
-        "monarch_logout",
+        *SESSION_TOOLS,
         # Accounts
         "update_account",
         # Side effecting: posts a refresh request to the institutions.
@@ -78,15 +88,33 @@ def is_read_only() -> bool:
     return os.environ.get(ENV_VAR, "").strip().lower() in _TRUTHY
 
 
+def hide_session_tools() -> bool:
+    """Whether only the login and logout tools are hidden for this process."""
+    return os.environ.get(HIDE_SESSION_ENV_VAR, "").strip().lower() in _TRUTHY
+
+
+def blocked_tools() -> FrozenSet[str]:
+    """The tool names that must not be registered, given the environment.
+
+    Read only wins: it already includes the session tools.
+    """
+    if is_read_only():
+        return MUTATING_TOOLS
+    if hide_session_tools():
+        return SESSION_TOOLS
+    return frozenset()
+
+
 def install(mcp: Any) -> None:
-    """Make ``mcp.tool()`` skip mutating tools while read only is enabled.
+    """Make ``mcp.tool()`` skip blocked tools (see ``blocked_tools``).
 
     Wrapping registration is what keeps this change small: every tool module
     already registers through ``@mcp.tool()``, so nothing else has to know
     about read only mode, and the decorated function is still returned so the
     re-exports in ``server.py`` keep working.
     """
-    if not is_read_only():
+    blocked = blocked_tools()
+    if not blocked:
         return
 
     original_tool = mcp.tool
@@ -100,16 +128,27 @@ def install(mcp: Any) -> None:
             # fn.__name__ would let a renamed mutating tool through the gate.
             positional = args[0] if args and isinstance(args[0], str) else None
             name = positional or kwargs.get("name") or getattr(fn, "__name__", "")
-            if name in MUTATING_TOOLS:
-                logger.info("Read only mode: not registering %s", name)
+            if name in blocked:
+                logger.info("Not registering %s (%s)", name, _mode_name())
                 return fn
             return register(fn)
 
         return decorator
 
     mcp.tool = guarded_tool  # type: ignore[method-assign]
-    logger.warning(
-        "%s is set: %d mutating tools will not be registered",
-        ENV_VAR,
-        len(MUTATING_TOOLS),
-    )
+    if blocked is MUTATING_TOOLS:
+        logger.warning(
+            "%s is set: %d mutating tools will not be registered",
+            ENV_VAR,
+            len(MUTATING_TOOLS),
+        )
+    else:
+        logger.warning(
+            "%s is set: %d session tools will not be registered",
+            HIDE_SESSION_ENV_VAR,
+            len(SESSION_TOOLS),
+        )
+
+
+def _mode_name() -> str:
+    return "read only mode" if is_read_only() else "session tools hidden"

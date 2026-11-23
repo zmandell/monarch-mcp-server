@@ -308,6 +308,13 @@ To allow writes, add `-e MONARCH_MCP_READ_ONLY=0`. That registers every
 mutating tool, including the login and logout tools, on the listening socket,
 so only do it where every client that can reach the port is trusted.
 
+To allow writes without exposing the session tools, add
+`-e MONARCH_MCP_READ_ONLY=0 -e MONARCH_MCP_HIDE_SESSION_TOOLS=1`. Transaction,
+rule, category and budget edits are then available, but `monarch_login`,
+`monarch_login_with_token` and `monarch_logout` are not registered, so a caller
+cannot log you out or swap the saved session. Log in with `login_setup.py`
+beforehand. If `MONARCH_MCP_READ_ONLY` is also on, it takes precedence.
+
 ### Connect from another machine
 
 > [!WARNING]
